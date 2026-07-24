@@ -12,6 +12,7 @@ import numpy as np
 
 from a1z.dynamics.gravity_model import GravityModel
 from a1z.motor_drivers.motor_b_driver import MixedMotorChain
+from a1z.robots.gripper import Gripper
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +78,7 @@ class ArmRobot:
         default_kp: Optional[np.ndarray] = None,
         default_kd: Optional[np.ndarray] = None,
         joint_limits: Optional[List[Tuple[float, float]]] = None,
+        gripper: Optional[Gripper] = None,
         control_freq_hz: int = 250,
         min_freq_hz: float = 80.0,
         motor_a_kt: float = 2.8,
@@ -104,6 +106,7 @@ class ArmRobot:
         self._default_kp = default_kp if default_kp is not None else np.array([30.0, 30.0, 30.0, 20.0, 5.0, 5.0])
         self._default_kd = default_kd if default_kd is not None else np.array([1.0, 1.0, 1.0, 0.5, 0.5, 0.5])
         self._joint_limits = joint_limits
+        self.gripper: Optional[Gripper] = gripper
         self._control_freq_hz = control_freq_hz
         self._control_period_s = 1.0 / control_freq_hz
         self._min_freq_hz = min_freq_hz
@@ -131,6 +134,8 @@ class ArmRobot:
         self._record_lock = threading.Lock()
         self._record_last_t: float = 0.0
         self._record_period: float = 1.0 / 50.0
+
+        self._gripper_free_drive: bool = False
 
         self._last_clip_warn_t: float = 0.0
 
@@ -173,6 +178,11 @@ class ArmRobot:
         """
         logger.info("Enabling motors...")
         self._motor_chain.enable_all()
+        if self.gripper is not None:
+            self.gripper.enable()
+            self.gripper.home()
+            # Route gripper CAN feedback through drain_and_update so last_feedback stays fresh.
+            self._motor_chain.register_external_motor(self.gripper._motor)
 
         # MotorA does not return feedback on enable alone — it needs at least one
         # MIT command first.  Send a zero-gain probe (kp=0, tiny kd, zero torque)
@@ -231,7 +241,42 @@ class ArmRobot:
         # Safety net: disable again from main thread in case the control thread
         # was killed before its own disable_all() completed (e.g. join timeout).
         self._motor_chain.disable_all()
+        if self.gripper is not None:
+            self.gripper.disable()
         logger.info("All motors disabled.")
+
+    def command_gripper(self, value: float) -> None:
+        """Set gripper target position.
+
+        Args:
+            value: Normalized position in [0.0, 1.0]. 0.0 = closed, 1.0 = fully open.
+
+        Raises:
+            RuntimeError: If no gripper was attached at construction.
+        """
+        if self.gripper is None:
+            raise RuntimeError("No gripper attached. Pass gripper= to get_a1z_robot().")
+        if self._estop_latch.is_set():
+            logger.warning("command_gripper rejected: robot is in estop")
+            return
+        self.gripper.command(value)
+
+    def get_gripper_pos(self) -> Optional[float]:
+        """Return current commanded gripper position [0.0=closed, 1.0=fully open], or None if no gripper."""
+        if self.gripper is None:
+            return None
+        return self.gripper.get_pos()
+
+    def set_gripper_free_drive(self, enabled: bool) -> None:
+        """Toggle gripper free-drive (zero-torque) mode for hand teaching.
+
+        When enabled, the control loop sends gripper.free_drive_step() instead
+        of step(), so the jaw produces no torque and the operator can open/close
+        it manually while feedback continues to stream.
+        """
+        if self.gripper is None:
+            return
+        self._gripper_free_drive = bool(enabled)
 
     def _accept_or_reject_stream(
         self, pos: np.ndarray
@@ -625,6 +670,8 @@ class ArmRobot:
                 logger.error(f"Control loop error: {e}")
                 logger.error("Emergency stop!")
                 self._motor_chain.disable_all()
+                if self.gripper is not None:
+                    self.gripper.disable()
                 self._running = False
                 return
 
@@ -649,6 +696,8 @@ class ArmRobot:
                             f"{consecutive_slow * _FREQ_CHECK_INTERVAL:.0f}s — emergency stop!"
                         )
                         self._motor_chain.disable_all()
+                        if self.gripper is not None:
+                            self.gripper.disable()
                         self._running = False
                         return
                 else:
@@ -671,6 +720,11 @@ class ArmRobot:
         except Exception:
             pass
         self._motor_chain.disable_all()
+        if self.gripper is not None:
+            try:
+                self.gripper.disable()
+            except Exception:
+                pass
         self._running = False
 
     def _update(self) -> None:
@@ -748,6 +802,13 @@ class ArmRobot:
             kd=cmd.kd,
             torque=motor_torques,
         )
+
+        # 7) Send gripper command (independent of arm gravity comp)
+        if self.gripper is not None:
+            if self._gripper_free_drive:
+                self.gripper.free_drive_step()
+            else:
+                self.gripper.step()
 
     def _read_state(self) -> None:
         """Read all motor feedback and update internal state."""
